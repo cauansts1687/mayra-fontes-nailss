@@ -18,7 +18,6 @@ import {
   Lock,
   Plus,
   Trash2,
-  Share2,
   Bell,
   Image as ImageIcon,
   LogOut,
@@ -35,7 +34,8 @@ import {
   Send,
   Cloud,
   CloudOff,
-  RefreshCw
+  RefreshCw,
+  Database
 } from 'lucide-react';
 
 // ============================================================================
@@ -63,7 +63,7 @@ const getSupabaseConfig = () => {
 
 async function supabaseRequest(path, options = {}) {
   const { url, key } = getSupabaseConfig();
-  if (!url || !key) return null;
+  if (!url || !key) throw new Error('Configuração do Supabase ausente.');
   const res = await fetch(`${url}/rest/v1/${path}`, {
     ...options,
     headers: {
@@ -73,44 +73,134 @@ async function supabaseRequest(path, options = {}) {
       ...(options.headers || {})
     }
   });
-  if (!res.ok) {
-    throw new Error(`Supabase HTTP ${res.status}`);
-  }
   const text = await res.text();
+  if (!res.ok) {
+    let parsedMsg = text || res.statusText;
+    try {
+      const jsonErr = JSON.parse(text);
+      parsedMsg = jsonErr.message || jsonErr.hint || jsonErr.details || parsedMsg;
+    } catch {}
+    throw new Error(`HTTP ${res.status}: ${parsedMsg}`);
+  }
   return text ? JSON.parse(text) : null;
 }
 
 async function pingSupabaseHeartbeat() {
-  const { url, key } = getSupabaseConfig();
-  if (!url || !key) return false;
   try {
     await supabaseRequest('studio_settings?on_conflict=key', {
       method: 'POST',
-      headers: { Prefer: 'resolution=merge-duplicates' },
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
       body: JSON.stringify({
         key: 'last_heartbeat',
         value: { timestamp: new Date().toISOString(), status: 'active' }
       })
     });
-    return true;
-  } catch {
-    return false;
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Falha no heartbeat' };
   }
 }
 
 async function saveStudioSettingCloud(key, value) {
-  const cfg = getSupabaseConfig();
-  if (!cfg.url || !cfg.key) return false;
-  await supabaseRequest('studio_settings?on_conflict=key', {
-    method: 'POST',
-    headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
-    body: JSON.stringify({
-      key,
-      value,
-      updated_at: new Date().toISOString()
-    })
-  });
-  return true;
+  try {
+    await supabaseRequest('studio_settings?on_conflict=key', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify({
+        key,
+        value,
+        updated_at: new Date().toISOString()
+      })
+    });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err?.message || 'Erro ao gravar em studio_settings' };
+  }
+}
+
+async function runCloudDiagnostics() {
+  const results = [];
+  const testId = `diag-${Date.now()}`;
+
+  // 1. Teste studio_settings
+  const s1 = await saveStudioSettingCloud('diag_check', { ok: true, at: new Date().toISOString() });
+  results.push({ table: 'studio_settings', ok: s1.ok, error: s1.error });
+
+  // 2. Teste blocked_slots (INSERT + DELETE)
+  try {
+    await supabaseRequest('blocked_slots', {
+      method: 'POST',
+      headers: { Prefer: 'return=minimal' },
+      body: JSON.stringify({
+        id: testId,
+        date: '2099-12-31',
+        full_day: true,
+        start_minutes: 0,
+        end_minutes: 0
+      })
+    });
+    await supabaseRequest(`blocked_slots?id=eq.${encodeURIComponent(testId)}`, {
+      method: 'DELETE',
+      headers: { Prefer: 'return=minimal' }
+    });
+    results.push({ table: 'blocked_slots', ok: true });
+  } catch (err) {
+    results.push({ table: 'blocked_slots', ok: false, error: err?.message });
+  }
+
+  // 3. Teste appointments (INSERT + DELETE)
+  try {
+    await supabaseRequest('appointments', {
+      method: 'POST',
+      headers: { Prefer: 'return=minimal' },
+      body: JSON.stringify({
+        id: testId,
+        service_id: 'diag',
+        service_name: 'Teste Diagnóstico',
+        date: '2099-12-31',
+        start_minutes: 540,
+        duration_minutes: 60,
+        time_label: '09:00 às 10:00',
+        client_name: 'Teste Sistema',
+        client_phone: '19900000000',
+        anamnesis: {},
+        original_price: 100,
+        discount_amount: 0,
+        final_price: 100,
+        status: 'cancelled'
+      })
+    });
+    await supabaseRequest(`appointments?id=eq.${encodeURIComponent(testId)}`, {
+      method: 'DELETE',
+      headers: { Prefer: 'return=minimal' }
+    });
+    results.push({ table: 'appointments', ok: true });
+  } catch (err) {
+    results.push({ table: 'appointments', ok: false, error: err?.message });
+  }
+
+  // 4. Teste coupons (INSERT + DELETE)
+  try {
+    await supabaseRequest('coupons?on_conflict=code', {
+      method: 'POST',
+      headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+      body: JSON.stringify({
+        code: 'DIAGTEST99',
+        discount_percent: 5,
+        label: 'Teste',
+        active: false
+      })
+    });
+    await supabaseRequest('coupons?code=eq.DIAGTEST99', {
+      method: 'DELETE',
+      headers: { Prefer: 'return=minimal' }
+    });
+    results.push({ table: 'coupons', ok: true });
+  } catch (err) {
+    results.push({ table: 'coupons', ok: false, error: err?.message });
+  }
+
+  return results;
 }
 
 async function hashSecretSHA256(secret) {
@@ -2135,6 +2225,7 @@ function BookingWizardModal({
   const [acceptedRules, setAcceptedRules] = useState(false);
   const [confirmedAppt, setConfirmedAppt] = useState(null);
   const [copiedPix, setCopiedPix] = useState(false);
+  const [savingBooking, setSavingBooking] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
@@ -2146,6 +2237,7 @@ function BookingWizardModal({
       setAcceptedRules(false);
       setConfirmedAppt(null);
       setCopiedPix(false);
+      setSavingBooking(false);
       if (initialCouponCode) {
         setCouponInput(initialCouponCode);
         const found = coupons.find(
@@ -2212,9 +2304,16 @@ function BookingWizardModal({
   };
 
   const handleConfirm = async () => {
-    if (!selectedSlot || !clientName.trim() || clientPhone.replace(/\D/g, '').length < 10 || !acceptedRules) {
+    if (
+      savingBooking ||
+      !selectedSlot ||
+      !clientName.trim() ||
+      clientPhone.replace(/\D/g, '').length < 10 ||
+      !acceptedRules
+    ) {
       return;
     }
+    setSavingBooking(true);
     const txid = `MF${Date.now().toString().slice(-6)}`;
     const pixPayload = generatePixBrCode({
       pixKey: STUDIO_INFO.pixKey,
@@ -2247,6 +2346,7 @@ function BookingWizardModal({
     };
 
     await onConfirmBooking(appt);
+    setSavingBooking(false);
     setConfirmedAppt(appt);
     setStep(7);
   };
@@ -2660,8 +2760,8 @@ function BookingWizardModal({
                     <LuxuryButton variant="secondary" onClick={() => setStep(5)}>
                       <ChevronLeft className="w-4 h-4" /> Voltar
                     </LuxuryButton>
-                    <LuxuryButton disabled={!acceptedRules} onClick={handleConfirm}>
-                      <span>Confirmar Reserva</span>
+                    <LuxuryButton disabled={!acceptedRules || savingBooking} onClick={handleConfirm}>
+                      <span>{savingBooking ? 'Registrando...' : 'Confirmar Reserva'}</span>
                       <CheckCircle2 className="w-4 h-4" />
                     </LuxuryButton>
                   </div>
@@ -2759,6 +2859,7 @@ function AdminPanelPage({
   vacationMode,
   onToggleVacationMode,
   cloudStatus,
+  cloudError,
   onManualSync
 }) {
   const [pinHashStorage, setPinHashStorage] = useState(() => {
@@ -2774,7 +2875,13 @@ function AdminPanelPage({
   const [pinError, setPinError] = useState('');
   const [failedAttempts, setFailedAttempts] = useState(0);
   const [lockoutUntil, setLockoutUntil] = useState(0);
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [isAuthenticated, setIsAuthenticated] = useState(() => {
+    try {
+      return sessionStorage.getItem('mf_admin_session') === 'active';
+    } catch {
+      return false;
+    }
+  });
 
   const [calMonth, setCalMonth] = useState(() => {
     const now = new Date();
@@ -2811,6 +2918,11 @@ function AdminPanelPage({
   const [blockSavedMsg, setBlockSavedMsg] = useState('');
   const [copiedStory, setCopiedStory] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [shareServiceId, setShareServiceId] = useState(services[0]?.id || 'molde-f1');
+  const [sharePhone, setSharePhone] = useState('');
+  const [shareScope, setShareScope] = useState('week');
+  const [diagResults, setDiagResults] = useState(null);
+  const [diagLoading, setDiagLoading] = useState(false);
 
   useEffect(() => {
     supabaseRequest('studio_settings?key=eq.admin_pin_hash')
@@ -2826,6 +2938,20 @@ function AdminPanelPage({
   }, []);
 
   const isFirstSetup = !pinHashStorage;
+
+  const grantSession = () => {
+    setIsAuthenticated(true);
+    try {
+      sessionStorage.setItem('mf_admin_session', 'active');
+    } catch {}
+  };
+
+  const revokeSession = () => {
+    setIsAuthenticated(false);
+    try {
+      sessionStorage.removeItem('mf_admin_session');
+    } catch {}
+  };
 
   const handleLogin = async (e) => {
     e.preventDefault();
@@ -2850,8 +2976,11 @@ function AdminPanelPage({
       try {
         localStorage.setItem('mf_admin_pin_hash', hashed);
       } catch {}
-      await saveStudioSettingCloud('admin_pin_hash', { hash: hashed });
-      setIsAuthenticated(true);
+      const cloudRes = await saveStudioSettingCloud('admin_pin_hash', { hash: hashed });
+      if (!cloudRes.ok) {
+        setPinSavedMsg(`Aviso Supabase: ${cloudRes.error}`);
+      }
+      grantSession();
       setPinInput('');
       setConfirmPinSetup('');
       setPinError('');
@@ -2860,7 +2989,7 @@ function AdminPanelPage({
 
     const candidateHash = await hashSecretSHA256(pinInput);
     if (candidateHash === pinHashStorage) {
-      setIsAuthenticated(true);
+      grantSession();
       setFailedAttempts(0);
       setPinInput('');
       setPinError('');
@@ -2962,27 +3091,87 @@ function AdminPanelPage({
     })
     .filter((a) => a.diffDays >= 18 && a.diffDays <= 35);
 
-  const handleCopyStoriesText = () => {
-    const freeSlots = getAvailableSlotsForDate(
-      selectedDayKey,
-      120,
-      appointments,
-      blockedSlots,
-      vacationMode
-    );
+  const buildAvailableSlotsMessage = () => {
+    const targetService = services.find((s) => s.id === shareServiceId) || services[0];
+    const duration = targetService?.duration || 120;
+    const siteUrl = typeof window !== 'undefined' ? window.location.origin : '';
+
+    if (shareScope === 'day') {
+      const freeSlots = getAvailableSlotsForDate(
+        selectedDayKey,
+        duration,
+        appointments,
+        blockedSlots,
+        vacationMode
+      );
+      const lines = [
+        `✨ *HORÁRIOS DISPONÍVEIS — MAYRA FONTES NAIL STUDIO* ✨`,
+        `📅 Data: *${formatDateBR(selectedDayKey)}*`,
+        `💅 Procedimento: *${targetService?.name || 'Atendimento'}* (${duration / 60}h)`,
+        ``,
+        ...(freeSlots.length > 0
+          ? freeSlots.map((s) => `• *${formatMinutes(s.startMinutes)}* (${s.label})`)
+          : ['• Agenda completa para esta data']),
+        ``,
+        `📲 Garanta sua vaga pelo link: ${siteUrl}`,
+        `Ou me responda por aqui com o horário escolhido! 💕`
+      ];
+      return lines.join('\n');
+    }
+
+    const baseDate = parseDateKey(selectedDayKey);
+    const weekBlocks = [];
+    for (let i = 0; i < 7; i++) {
+      const d = new Date(baseDate);
+      d.setDate(baseDate.getDate() + i);
+      const dayKey = toDateKey(d);
+      const dow = d.getDay();
+      if (!BUSINESS_HOURS[dow]) continue;
+      const freeSlots = getAvailableSlotsForDate(
+        dayKey,
+        duration,
+        appointments,
+        blockedSlots,
+        vacationMode
+      );
+      if (freeSlots.length === 0) continue;
+      const weekdayName = d
+        .toLocaleDateString('pt-BR', { weekday: 'long' })
+        .replace('-feira', '')
+        .replace(/^\w/, (c) => c.toUpperCase());
+      const timesStr = freeSlots.map((s) => formatMinutes(s.startMinutes)).join(' • ');
+      weekBlocks.push(`📅 *${weekdayName} (${formatDateBR(dayKey).slice(0, 5)}):*\n   ⏰ ${timesStr}`);
+    }
+
     const lines = [
-      `✨ *HORÁRIOS DISPONÍVEIS — MAYRA FONTES NAIL STUDIO* ✨`,
-      `📅 Data: *${formatDateBR(selectedDayKey)}*`,
+      `✨ *AGENDA DA SEMANA — MAYRA FONTES NAIL STUDIO* ✨`,
+      `💅 Procedimento: *${targetService?.name || 'Atendimento'}* (${duration / 60}h)`,
       ``,
-      ...(freeSlots.length > 0
-        ? freeSlots.map((s) => `• ${formatMinutes(s.startMinutes)}`)
-        : ['• Agenda completa para esta data']),
+      ...(weekBlocks.length > 0
+        ? weekBlocks
+        : ['• Agenda da semana completa no momento! Consulte a próxima semana pelo link abaixo.']),
       ``,
-      `📲 Reserve online ou pelo WhatsApp: ${STUDIO_INFO.whatsappDisplay}`
+      `📲 Reserve online em 1 minuto: ${siteUrl}`,
+      `Ou me responda por aqui qual dia e horário prefere! 💕`
     ];
-    navigator.clipboard?.writeText(lines.join('\n'));
+    return lines.join('\n');
+  };
+
+  const previewSlotsMessage = buildAvailableSlotsMessage();
+
+  const handleCopyStoriesText = () => {
+    navigator.clipboard?.writeText(previewSlotsMessage);
     setCopiedStory(true);
     setTimeout(() => setCopiedStory(false), 2500);
+  };
+
+  const handleSendWhatsappSlots = () => {
+    const cleanDigits = sharePhone.replace(/\D/g, '');
+    const waBase =
+      cleanDigits.length >= 10
+        ? `https://wa.me/55${cleanDigits}?text=${encodeURIComponent(previewSlotsMessage)}`
+        : `https://wa.me/?text=${encodeURIComponent(previewSlotsMessage)}`;
+    window.open(waBase, '_blank', 'noopener,noreferrer');
   };
 
   const handleCreateEncaixe = async (e) => {
@@ -3009,7 +3198,10 @@ function AdminPanelPage({
       status: 'confirmed',
       createdAt: new Date().toISOString()
     };
-    await onCreateAppointment(newAppt);
+    const res = await onCreateAppointment(newAppt);
+    if (!res.ok) {
+      alert(`Atenção: salvo apenas localmente. Erro Supabase: ${res.error}`);
+    }
     setSelectedDayKey(encaixeForm.date);
     setShowEncaixeModal(false);
     setEncaixeForm({ ...encaixeForm, clientName: '', clientPhone: '' });
@@ -3025,13 +3217,13 @@ function AdminPanelPage({
         field === 'gallery'
           ? { ...media, gallery: [compressed, ...(media.gallery || [])] }
           : { ...media, [field]: compressed };
-      const ok = await onSaveMedia(nextMedia);
+      const res = await onSaveMedia(nextMedia);
       setMediaSavedMsg(
-        ok
+        res.ok
           ? 'Salvo na nuvem! Já aparece no celular.'
-          : 'Erro ao salvar na nuvem (rode o SQL de permissões no Supabase).'
+          : `Erro Supabase: ${res.error || 'verifique permissões'}`
       );
-      setTimeout(() => setMediaSavedMsg(''), 5000);
+      setTimeout(() => setMediaSavedMsg(''), 6000);
     } catch {
       setMediaSavedMsg('Erro ao enviar imagem. Tente uma foto menor.');
     }
@@ -3054,7 +3246,7 @@ function AdminPanelPage({
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-semibold">
-                    <CloudOff className="w-3.5 h-3.5" /> Modo Local (Verifique internet ou SQL)
+                    <CloudOff className="w-3.5 h-3.5" /> Modo Local {cloudError ? `(${cloudError})` : ''}
                   </span>
                 )}
               </div>
@@ -3065,6 +3257,22 @@ function AdminPanelPage({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              disabled={diagLoading}
+              onClick={async () => {
+                setDiagLoading(true);
+                const r = await runCloudDiagnostics();
+                setDiagResults(r);
+                setDiagLoading(false);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-full bg-[#FAF6F5] border border-[#23171C]/15 text-xs font-medium hover:border-[#C86D84] cursor-pointer"
+              title="Testar gravação real nas 4 tabelas do Supabase"
+            >
+              <Database className="w-3.5 h-3.5 text-[#C86D84]" />
+              {diagLoading ? 'Testando...' : 'Testar Banco'}
+            </button>
+
             <button
               type="button"
               onClick={async () => {
@@ -3101,7 +3309,7 @@ function AdminPanelPage({
 
             <button
               type="button"
-              onClick={() => setIsAuthenticated(false)}
+              onClick={revokeSession}
               className="p-2.5 rounded-full border border-[#23171C]/15 text-[#23171C]/70 hover:text-red-600 cursor-pointer"
               title="Sair"
             >
@@ -3109,6 +3317,38 @@ function AdminPanelPage({
             </button>
           </div>
         </div>
+
+        {diagResults && (
+          <div className="bg-white rounded-3xl p-5 border border-[#23171C]/15 shadow-sm space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="font-serif-editorial text-xl text-[#23171C]">
+                Diagnóstico de Gravação Real no Supabase
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDiagResults(null)}
+                className="text-xs text-[#23171C]/50 hover:text-[#23171C] cursor-pointer"
+              >
+                Fechar
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              {diagResults.map((d) => (
+                <div
+                  key={d.table}
+                  className={`p-3 rounded-2xl border ${
+                    d.ok
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                      : 'bg-red-50 border-red-200 text-red-800'
+                  }`}
+                >
+                  <p className="font-bold">{d.table}</p>
+                  <p className="mt-0.5">{d.ok ? '✅ Gravando 100% na nuvem' : `❌ ${d.error}`}</p>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
           <div className="lg:col-span-7 bg-white rounded-3xl p-6 border border-[#23171C]/10 shadow-sm">
@@ -3125,32 +3365,210 @@ function AdminPanelPage({
               </h2>
               <button
                 type="button"
-                onClick={async () => {
-                  const [sh, sm] = blockForm.startTime.split(':').map(Number);
-                  const [eh, em] = blockForm.endTime.split(':').map(Number);
-                  setBlockSavedMsg('Salvando bloqueio...');
-                  const ok = await onAddBlockedSlot({
-                    id: `blk-${Date.now()}`,
-                    date: blockForm.date,
-                    fullDay: blockForm.fullDay,
-                    startMinutes: sh * 60 + sm,
-                    endMinutes: eh * 60 + em
-                  });
-                  setBlockSavedMsg(
-                    ok
-                      ? 'Bloqueio salvo na nuvem!'
-                      : 'Falha ao salvar no banco (verifique permissões SQL).'
-                  );
-                  setTimeout(() => setBlockSavedMsg(''), 4000);
-                }}
-                className="w-full py-2.5 rounded-xl bg-[#23171C] text-white font-semibold hover:bg-[#C86D84] transition-colors cursor-pointer"
+                onClick={() => setCalMonth(new Date(year, month + 1, 1))}
+                className="p-2 rounded-full hover:bg-[#FAF6F5] cursor-pointer"
               >
-                Salvar Bloqueio
+                <ChevronRight className="w-5 h-5" />
               </button>
-              {blockSavedMsg && (
-                <p className="text-xs font-semibold text-emerald-700">{blockSavedMsg}</p>
-              )}
             </div>
+
+            <div className="grid grid-cols-7 gap-2 text-center text-xs font-semibold text-[#23171C]/50 mb-2">
+              {['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'].map((d) => (
+                <div key={d}>{d}</div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-7 gap-2">
+              {calendarCells.map((cell, idx) => {
+                if (!cell) return <div key={`empty-${idx}`} />;
+                const isSelected = selectedDayKey === cell.key;
+                return (
+                  <button
+                    key={cell.key}
+                    type="button"
+                    onClick={() => setSelectedDayKey(cell.key)}
+                    className={`p-2.5 rounded-2xl border text-center transition-all cursor-pointer ${
+                      isSelected
+                        ? 'bg-[#23171C] text-white border-[#23171C] shadow-md'
+                        : cell.isBlocked
+                        ? 'bg-red-50 border-red-200 text-red-700'
+                        : 'bg-[#FAF6F5] border-transparent hover:border-[#C86D84]'
+                    }`}
+                  >
+                    <span className="block text-sm font-bold">{cell.day}</span>
+                    {cell.isBlocked ? (
+                      <span className="block text-[9px] uppercase font-bold mt-0.5">Folga</span>
+                    ) : cell.count > 0 ? (
+                      <span
+                        className={`block text-[10px] mt-0.5 font-medium ${
+                          isSelected ? 'text-[#E6C79C]' : 'text-[#C86D84]'
+                        }`}
+                      >
+                        {cell.count} {cell.count === 1 ? 'cliente' : 'clientes'}
+                      </span>
+                    ) : (
+                      <span className="block text-[10px] opacity-40 mt-0.5">Livre</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="lg:col-span-5 bg-white rounded-3xl p-6 border border-[#23171C]/10 shadow-sm space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <span className="text-xs uppercase tracking-wider text-[#9E5B6B] font-semibold">
+                  Agenda do Dia
+                </span>
+                <h3 className="font-serif-editorial text-2xl text-[#23171C]">
+                  {formatDateBR(selectedDayKey)} ({selectedDayAppointments.length}{' '}
+                  {selectedDayAppointments.length === 1 ? 'pessoa' : 'pessoas'})
+                </h3>
+              </div>
+            </div>
+
+            <div className="bg-[#FAF6F5] rounded-2xl p-4 border border-[#C86D84]/25 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-bold uppercase tracking-wider text-[#9E5B6B]">
+                  Enviar Horários Livres
+                </span>
+                <div className="inline-flex rounded-xl bg-white p-0.5 border border-[#23171C]/12 text-[11px] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setShareScope('week')}
+                    className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+                      shareScope === 'week'
+                        ? 'bg-[#C86D84] text-white'
+                        : 'text-[#23171C]/70 hover:text-[#23171C]'
+                    }`}
+                  >
+                    Semana (7 dias)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShareScope('day')}
+                    className={`px-2.5 py-1 rounded-lg transition-colors cursor-pointer ${
+                      shareScope === 'day'
+                        ? 'bg-[#C86D84] text-white'
+                        : 'text-[#23171C]/70 hover:text-[#23171C]'
+                    }`}
+                  >
+                    Só {formatDateBR(selectedDayKey).slice(0, 5)}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <select
+                  value={shareServiceId}
+                  onChange={(e) => setShareServiceId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-[#23171C]/15 bg-white text-xs font-medium text-[#23171C]"
+                >
+                  {services.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      Procedimento: {s.name} ({s.duration / 60}h)
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="bg-white rounded-xl p-3 border border-[#23171C]/10 text-[11px] text-[#23171C]/80 whitespace-pre-line max-h-36 overflow-y-auto leading-relaxed font-mono">
+                {previewSlotsMessage}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="tel"
+                  value={sharePhone}
+                  onChange={(e) => setSharePhone(formatPhoneMask(e.target.value))}
+                  placeholder="WhatsApp da cliente (opcional)"
+                  className="flex-1 min-w-[140px] px-3 py-2 rounded-xl border border-[#23171C]/15 bg-white text-xs"
+                />
+                <button
+                  type="button"
+                  onClick={handleSendWhatsappSlots}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#25D366] hover:bg-[#1ebe5d] text-white text-xs font-semibold transition-colors cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  Enviar WhatsApp
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopyStoriesText}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-[#23171C]/15 text-xs font-semibold text-[#23171C] hover:border-[#C86D84] cursor-pointer"
+                >
+                  {copiedStory ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5 text-[#C86D84]" />
+                  )}
+                  {copiedStory ? 'Copiado!' : 'Copiar'}
+                </button>
+              </div>
+            </div>
+
+            {selectedDayAppointments.length === 0 ? (
+              <p className="text-sm text-[#23171C]/50 py-10 text-center">
+                Nenhuma cliente agendada para este dia.
+              </p>
+            ) : (
+              <div className="space-y-3 max-h-[380px] overflow-y-auto pr-1">
+                {selectedDayAppointments.map((appt) => (
+                  <div
+                    key={appt.id}
+                    className="p-4 rounded-2xl bg-[#FAF6F5] border border-[#23171C]/10 space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <span className="text-xs font-bold text-[#C86D84]">{appt.timeLabel}</span>
+                        <h4 className="font-serif-editorial text-xl font-semibold text-[#23171C]">
+                          {appt.clientName}
+                        </h4>
+                        <p className="text-xs text-[#23171C]/75">{appt.serviceName}</p>
+                      </div>
+                      <span className="font-serif-editorial text-lg font-bold text-[#23171C]">
+                        {formatBRL(appt.finalPrice)}
+                      </span>
+                    </div>
+
+                    {appt.anamnesis && (
+                      <div className="text-[11px] text-[#23171C]/65 bg-white p-2.5 rounded-xl border border-[#23171C]/5">
+                        <p>
+                          <strong>1ª vez:</strong> {appt.anamnesis.firstTime} •{' '}
+                          <strong>Unhas:</strong> {appt.anamnesis.nailCondition}
+                        </p>
+                        <p>
+                          <strong>Alergias:</strong> {appt.anamnesis.allergies}
+                        </p>
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between pt-1">
+                      {appt.clientPhone ? (
+                        <a
+                          href={`https://wa.me/55${appt.clientPhone.replace(/\D/g, '')}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 hover:underline"
+                        >
+                          <Phone className="w-3.5 h-3.5" /> Chamar Cliente
+                        </a>
+                      ) : (
+                        <span />
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => onCancelAppointment(appt.id)}
+                        className="text-xs text-red-600 hover:underline cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
@@ -3191,21 +3609,31 @@ function AdminPanelPage({
               )}
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   const [sh, sm] = blockForm.startTime.split(':').map(Number);
                   const [eh, em] = blockForm.endTime.split(':').map(Number);
-                  onAddBlockedSlot({
+                  setBlockSavedMsg('Salvando bloqueio...');
+                  const res = await onAddBlockedSlot({
                     id: `blk-${Date.now()}`,
                     date: blockForm.date,
                     fullDay: blockForm.fullDay,
                     startMinutes: sh * 60 + sm,
                     endMinutes: eh * 60 + em
                   });
+                  setBlockSavedMsg(
+                    res.ok
+                      ? 'Bloqueio salvo na nuvem!'
+                      : `Erro ao salvar: ${res.error || 'verifique permissões SQL'}`
+                  );
+                  setTimeout(() => setBlockSavedMsg(''), 6000);
                 }}
                 className="w-full py-2.5 rounded-xl bg-[#23171C] text-white font-semibold hover:bg-[#C86D84] transition-colors cursor-pointer"
               >
                 Salvar Bloqueio
               </button>
+              {blockSavedMsg && (
+                <p className="text-xs font-semibold text-[#C86D84]">{blockSavedMsg}</p>
+              )}
             </div>
 
             {blockedSlots.length > 0 && (
@@ -3467,10 +3895,14 @@ function AdminPanelPage({
                     try {
                       localStorage.setItem('mf_admin_pin_hash', hashed);
                     } catch {}
-                    await saveStudioSettingCloud('admin_pin_hash', { hash: hashed });
+                    const cloudRes = await saveStudioSettingCloud('admin_pin_hash', { hash: hashed });
                     setNewPinInput('');
-                    setPinSavedMsg('Senha atualizada e sincronizada na nuvem!');
-                    setTimeout(() => setPinSavedMsg(''), 3000);
+                    setPinSavedMsg(
+                      cloudRes.ok
+                        ? 'Senha atualizada e sincronizada na nuvem!'
+                        : `Erro Supabase: ${cloudRes.error}`
+                    );
+                    setTimeout(() => setPinSavedMsg(''), 6000);
                   }}
                   className="px-4 py-2 rounded-xl bg-[#23171C] text-white text-xs font-semibold cursor-pointer"
                 >
@@ -3582,6 +4014,7 @@ export default function App() {
   const [bookingPreService, setBookingPreService] = useState(null);
   const [bookingPreCoupon, setBookingPreCoupon] = useState(null);
   const [cloudStatus, setCloudStatus] = useState('connecting');
+  const [cloudError, setCloudError] = useState('');
 
   const [services] = useState(() => {
     try {
@@ -3658,6 +4091,7 @@ export default function App() {
     const { url, key } = getSupabaseConfig();
     if (!url || !key) {
       setCloudStatus('local');
+      setCloudError('Chaves ausentes');
       return;
     }
     try {
@@ -3734,8 +4168,10 @@ export default function App() {
 
       await pingSupabaseHeartbeat();
       setCloudStatus('connected');
-    } catch {
+      setCloudError('');
+    } catch (err) {
       setCloudStatus('local');
+      setCloudError(err?.message || 'Erro de conexão');
     }
   }, []);
 
@@ -3823,8 +4259,13 @@ export default function App() {
         })
       });
       setCloudStatus('connected');
-    } catch {
+      setCloudError('');
+      return { ok: true };
+    } catch (err) {
+      const msg = err?.message || 'Erro ao salvar agendamento';
       setCloudStatus('local');
+      setCloudError(msg);
+      return { ok: false, error: msg };
     }
   };
 
@@ -3838,7 +4279,10 @@ export default function App() {
         headers: { Prefer: 'return=minimal' },
         body: JSON.stringify({ status: 'cancelled' })
       });
-    } catch {}
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err?.message };
+    }
   };
 
   const handleAddBlockedSlot = async (block) => {
@@ -3856,10 +4300,13 @@ export default function App() {
         })
       });
       setCloudStatus('connected');
-      return true;
-    } catch {
+      setCloudError('');
+      return { ok: true };
+    } catch (err) {
+      const msg = err?.message || 'Erro desconhecido';
       setCloudStatus('local');
-      return false;
+      setCloudError(msg);
+      return { ok: false, error: msg };
     }
   };
 
@@ -3870,7 +4317,10 @@ export default function App() {
         method: 'DELETE',
         headers: { Prefer: 'return=minimal' }
       });
-    } catch {}
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err?.message };
+    }
   };
 
   const handleAddCoupon = async (couponObj) => {
@@ -3886,7 +4336,10 @@ export default function App() {
           active: couponObj.active
         })
       });
-    } catch {}
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err?.message };
+    }
   };
 
   const handleDeleteCoupon = async (code) => {
@@ -3896,49 +4349,38 @@ export default function App() {
         method: 'DELETE',
         headers: { Prefer: 'return=minimal' }
       });
-    } catch {}
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err?.message };
+    }
   };
 
   const handleSaveTestimonials = async (nextList) => {
     setTestimonials(nextList);
-    try {
-      await saveStudioSettingCloud('testimonials', nextList);
-      return true;
-    } catch {
-      return false;
-    }
+    return await saveStudioSettingCloud('testimonials', nextList);
   };
 
   const handleSaveCampaign = async (nextCamp) => {
     setCampaign(nextCamp);
-    try {
-      await saveStudioSettingCloud('campaign', nextCamp);
-      return true;
-    } catch {
-      return false;
-    }
+    return await saveStudioSettingCloud('campaign', nextCamp);
   };
 
   const handleSaveMedia = async (nextMedia) => {
     setMedia(nextMedia);
-    try {
-      await saveStudioSettingCloud('media', nextMedia);
+    const res = await saveStudioSettingCloud('media', nextMedia);
+    if (res.ok) {
       setCloudStatus('connected');
-      return true;
-    } catch {
+      setCloudError('');
+    } else {
       setCloudStatus('local');
-      return false;
+      setCloudError(res.error || '');
     }
+    return res;
   };
 
   const handleToggleVacationMode = async (nextActive) => {
     setVacationMode(nextActive);
-    try {
-      await saveStudioSettingCloud('vacation_mode', { active: nextActive });
-      return true;
-    } catch {
-      return false;
-    }
+    return await saveStudioSettingCloud('vacation_mode', { active: nextActive });
   };
 
   const navigate = (path) => {
@@ -4036,6 +4478,7 @@ export default function App() {
             vacationMode={vacationMode}
             onToggleVacationMode={handleToggleVacationMode}
             cloudStatus={cloudStatus}
+            cloudError={cloudError}
             onManualSync={syncFromSupabase}
           />
         )}
