@@ -100,20 +100,17 @@ async function pingSupabaseHeartbeat() {
 
 async function saveStudioSettingCloud(key, value) {
   const cfg = getSupabaseConfig();
-  if (!cfg.url || !cfg.key) return;
-  try {
-    await supabaseRequest('studio_settings?on_conflict=key', {
-      method: 'POST',
-      headers: { Prefer: 'resolution=merge-duplicates' },
-      body: JSON.stringify({
-        key,
-        value,
-        updated_at: new Date().toISOString()
-      })
-    });
-  } catch {
-    // Mantém fallback localStorage
-  }
+  if (!cfg.url || !cfg.key) return false;
+  await supabaseRequest('studio_settings?on_conflict=key', {
+    method: 'POST',
+    headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+    body: JSON.stringify({
+      key,
+      value,
+      updated_at: new Date().toISOString()
+    })
+  });
+  return true;
 }
 
 async function hashSecretSHA256(secret) {
@@ -2810,6 +2807,8 @@ function AdminPanelPage({
   });
   const [newPinInput, setNewPinInput] = useState('');
   const [pinSavedMsg, setPinSavedMsg] = useState('');
+  const [mediaSavedMsg, setMediaSavedMsg] = useState('');
+  const [blockSavedMsg, setBlockSavedMsg] = useState('');
   const [copiedStory, setCopiedStory] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
@@ -3019,14 +3018,22 @@ function AdminPanelPage({
   const handleMediaUpload = async (field, file) => {
     if (!file) return;
     try {
-      const compressed = await compressImageFile(file);
+      setMediaSavedMsg('Enviando para a nuvem...');
+      const isLogo = field === 'logo';
+      const compressed = await compressImageFile(file, isLogo ? 320 : 800, isLogo ? 0.85 : 0.72);
       const nextMedia =
         field === 'gallery'
           ? { ...media, gallery: [compressed, ...(media.gallery || [])] }
           : { ...media, [field]: compressed };
-      await onSaveMedia(nextMedia);
+      const ok = await onSaveMedia(nextMedia);
+      setMediaSavedMsg(
+        ok
+          ? 'Salvo na nuvem! Já aparece no celular.'
+          : 'Erro ao salvar na nuvem (rode o SQL de permissões no Supabase).'
+      );
+      setTimeout(() => setMediaSavedMsg(''), 5000);
     } catch {
-      // ignora erro de leitura
+      setMediaSavedMsg('Erro ao enviar imagem. Tente uma foto menor.');
     }
   };
 
@@ -3118,145 +3125,30 @@ function AdminPanelPage({
               </h2>
               <button
                 type="button"
-                onClick={() => setCalMonth(new Date(year, month + 1, 1))}
-                className="p-2 rounded-full hover:bg-[#FAF6F5] cursor-pointer"
+                onClick={async () => {
+                  const [sh, sm] = blockForm.startTime.split(':').map(Number);
+                  const [eh, em] = blockForm.endTime.split(':').map(Number);
+                  setBlockSavedMsg('Salvando bloqueio...');
+                  const ok = await onAddBlockedSlot({
+                    id: `blk-${Date.now()}`,
+                    date: blockForm.date,
+                    fullDay: blockForm.fullDay,
+                    startMinutes: sh * 60 + sm,
+                    endMinutes: eh * 60 + em
+                  });
+                  setBlockSavedMsg(
+                    ok
+                      ? 'Bloqueio salvo na nuvem!'
+                      : 'Falha ao salvar no banco (verifique permissões SQL).'
+                  );
+                  setTimeout(() => setBlockSavedMsg(''), 4000);
+                }}
+                className="w-full py-2.5 rounded-xl bg-[#23171C] text-white font-semibold hover:bg-[#C86D84] transition-colors cursor-pointer"
               >
-                <ChevronRight className="w-5 h-5" />
+                Salvar Bloqueio
               </button>
-            </div>
-
-            <div className="grid grid-cols-7 gap-1.5 text-center text-[11px] font-semibold text-[#23171C]/50 pb-2">
-              {['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'].map((d) => (
-                <div key={d}>{d}</div>
-              ))}
-            </div>
-
-            <div className="grid grid-cols-7 gap-1.5">
-              {calendarCells.map((cell, idx) => {
-                if (!cell) return <div key={`empty-${idx}`} className="h-16" />;
-                const isSelected = cell.key === selectedDayKey;
-                return (
-                  <button
-                    key={cell.key}
-                    type="button"
-                    onClick={() => setSelectedDayKey(cell.key)}
-                    className={`h-16 rounded-2xl border p-1.5 flex flex-col items-center justify-between transition-all cursor-pointer ${
-                      isSelected
-                        ? 'bg-[#23171C] text-white border-[#23171C] shadow-md'
-                        : cell.isBlocked
-                        ? 'bg-red-50 border-red-200 text-red-800'
-                        : 'bg-[#FAF6F5]/70 border-[#23171C]/8 hover:border-[#C86D84]'
-                    }`}
-                  >
-                    <span className="text-xs font-bold">{cell.day}</span>
-                    {cell.count > 0 ? (
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                          isSelected
-                            ? 'bg-[#C86D84] text-white'
-                            : 'bg-[#C86D84]/15 text-[#C86D84]'
-                        }`}
-                      >
-                        {cell.count} {cell.count === 1 ? 'cliente' : 'clientes'}
-                      </span>
-                    ) : cell.isBlocked ? (
-                      <span className="text-[9px] uppercase font-semibold">Folga</span>
-                    ) : (
-                      <span className="text-[9px] opacity-40">Livre</span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="lg:col-span-5 bg-white rounded-3xl p-6 border border-[#23171C]/10 shadow-sm flex flex-col justify-between space-y-5">
-            <div>
-              <div className="flex items-center justify-between pb-4 border-b border-[#23171C]/10">
-                <div>
-                  <span className="text-[11px] uppercase tracking-wider text-[#C86D84] font-semibold">
-                    Agenda do Dia
-                  </span>
-                  <h3 className="font-serif-editorial text-2xl text-[#23171C]">
-                    {formatDateBR(selectedDayKey)} ({selectedDayAppointments.length}{' '}
-                    {selectedDayAppointments.length === 1 ? 'pessoa' : 'pessoas'})
-                  </h3>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleCopyStoriesText}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[#FAF6F5] border border-[#23171C]/12 text-xs font-medium hover:border-[#C86D84] cursor-pointer"
-                >
-                  {copiedStory ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Share2 className="w-3.5 h-3.5 text-[#C86D84]" />}
-                  {copiedStory ? 'Copiado!' : 'Copiar Horários'}
-                </button>
-              </div>
-
-              {selectedDayAppointments.length === 0 ? (
-                <div className="py-12 text-center text-sm text-[#23171C]/55">
-                  Nenhuma cliente agendada para este dia.
-                </div>
-              ) : (
-                <div className="space-y-3 mt-4 max-h-[420px] overflow-y-auto pr-1">
-                  {selectedDayAppointments.map((appt) => (
-                    <div
-                      key={appt.id}
-                      className="p-4 rounded-2xl bg-[#FAF6F5] border border-[#23171C]/10 space-y-2"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div>
-                          <span className="inline-block px-2.5 py-0.5 rounded-full bg-[#23171C] text-white text-xs font-semibold">
-                            {appt.timeLabel}
-                          </span>
-                          <h4 className="font-serif-editorial text-xl font-semibold text-[#23171C] mt-1">
-                            {appt.clientName}
-                          </h4>
-                          <p className="text-xs font-medium text-[#C86D84]">{appt.serviceName}</p>
-                        </div>
-                        <span className="font-serif-editorial text-lg font-bold text-[#23171C]">
-                          {formatBRL(appt.finalPrice)}
-                        </span>
-                      </div>
-
-                      {appt.anamnesis && (
-                        <div className="text-[11px] text-[#23171C]/70 bg-white p-2.5 rounded-xl border border-[#23171C]/5 space-y-0.5">
-                          <p>
-                            <strong>1ª vez:</strong> {appt.anamnesis.firstTime}
-                          </p>
-                          <p>
-                            <strong>Alergias:</strong> {appt.anamnesis.allergies}
-                          </p>
-                          <p>
-                            <strong>Unhas:</strong> {appt.anamnesis.nailCondition}
-                          </p>
-                        </div>
-                      )}
-
-                      <div className="flex items-center justify-between pt-1">
-                        {appt.clientPhone ? (
-                          <a
-                            href={`https://wa.me/55${appt.clientPhone.replace(/\D/g, '')}`}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 hover:underline"
-                          >
-                            <Phone className="w-3.5 h-3.5" /> {appt.clientPhone}
-                          </a>
-                        ) : (
-                          <span className="text-xs text-[#23171C]/45">Sem telefone</span>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={() => onCancelAppointment(appt.id)}
-                          className="text-xs text-red-600 hover:underline cursor-pointer"
-                        >
-                          Cancelar horário
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+              {blockSavedMsg && (
+                <p className="text-xs font-semibold text-emerald-700">{blockSavedMsg}</p>
               )}
             </div>
           </div>
@@ -3547,6 +3439,9 @@ function AdminPanelPage({
                 </label>
               ))}
             </div>
+            {mediaSavedMsg && (
+              <p className="text-xs text-emerald-700 font-semibold">{mediaSavedMsg}</p>
+            )}
 
             <div className="pt-3 border-t border-[#23171C]/10">
               <label className="block text-xs font-semibold mb-1.5">
@@ -3940,6 +3835,7 @@ export default function App() {
     try {
       await supabaseRequest(`appointments?id=eq.${encodeURIComponent(apptId)}`, {
         method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
         body: JSON.stringify({ status: 'cancelled' })
       });
     } catch {}
@@ -3950,6 +3846,7 @@ export default function App() {
     try {
       await supabaseRequest('blocked_slots', {
         method: 'POST',
+        headers: { Prefer: 'return=minimal' },
         body: JSON.stringify({
           id: block.id,
           date: block.date,
@@ -3958,14 +3855,20 @@ export default function App() {
           end_minutes: block.endMinutes
         })
       });
-    } catch {}
+      setCloudStatus('connected');
+      return true;
+    } catch {
+      setCloudStatus('local');
+      return false;
+    }
   };
 
   const handleDeleteBlockedSlot = async (blockId) => {
     setBlockedSlots((prev) => prev.filter((x) => x.id !== blockId));
     try {
       await supabaseRequest(`blocked_slots?id=eq.${encodeURIComponent(blockId)}`, {
-        method: 'DELETE'
+        method: 'DELETE',
+        headers: { Prefer: 'return=minimal' }
       });
     } catch {}
   };
@@ -3975,7 +3878,7 @@ export default function App() {
     try {
       await supabaseRequest('coupons?on_conflict=code', {
         method: 'POST',
-        headers: { Prefer: 'resolution=merge-duplicates' },
+        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
         body: JSON.stringify({
           code: couponObj.code,
           discount_percent: couponObj.discountPercent,
@@ -3990,29 +3893,52 @@ export default function App() {
     setCoupons((prev) => prev.filter((x) => x.code !== code));
     try {
       await supabaseRequest(`coupons?code=eq.${encodeURIComponent(code)}`, {
-        method: 'DELETE'
+        method: 'DELETE',
+        headers: { Prefer: 'return=minimal' }
       });
     } catch {}
   };
 
   const handleSaveTestimonials = async (nextList) => {
     setTestimonials(nextList);
-    await saveStudioSettingCloud('testimonials', nextList);
+    try {
+      await saveStudioSettingCloud('testimonials', nextList);
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const handleSaveCampaign = async (nextCamp) => {
     setCampaign(nextCamp);
-    await saveStudioSettingCloud('campaign', nextCamp);
+    try {
+      await saveStudioSettingCloud('campaign', nextCamp);
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const handleSaveMedia = async (nextMedia) => {
     setMedia(nextMedia);
-    await saveStudioSettingCloud('media', nextMedia);
+    try {
+      await saveStudioSettingCloud('media', nextMedia);
+      setCloudStatus('connected');
+      return true;
+    } catch {
+      setCloudStatus('local');
+      return false;
+    }
   };
 
   const handleToggleVacationMode = async (nextActive) => {
     setVacationMode(nextActive);
-    await saveStudioSettingCloud('vacation_mode', { active: nextActive });
+    try {
+      await saveStudioSettingCloud('vacation_mode', { active: nextActive });
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const navigate = (path) => {
