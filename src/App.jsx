@@ -41,34 +41,34 @@ import {
 // ============================================================================
 // CONFIGURAÇÃO SUPABASE (PERSISTÊNCIA REAL EM NUVEM + ANTI-HIBERNAÇÃO)
 // ============================================================================
-const getEnvVar = (key, fallback = '') => {
+const DEFAULT_SUPABASE_URL = 'https://eneruaymkzpryyckswuq.supabase.co';
+const DEFAULT_SUPABASE_ANON_KEY = 'sb_publishable_i7nUwzJZDjRn7kcCMZHhEA_aJzPQo-v';
+
+const getSupabaseConfig = () => {
+  let url = DEFAULT_SUPABASE_URL;
+  let key = DEFAULT_SUPABASE_ANON_KEY;
   try {
-    if (typeof window !== 'undefined' && window.__ENV__ && window.__ENV__[key]) {
-      return window.__ENV__[key];
-    }
-    if (typeof globalThis !== 'undefined' && globalThis[key]) {
-      return globalThis[key];
-    }
-    if (typeof process !== 'undefined' && process.env && process.env[key]) {
-      return process.env[key];
+    if (typeof window !== 'undefined' && window.__ENV__) {
+      if (window.__ENV__.VITE_SUPABASE_URL) url = window.__ENV__.VITE_SUPABASE_URL;
+      if (window.__ENV__.VITE_SUPABASE_ANON_KEY) key = window.__ENV__.VITE_SUPABASE_ANON_KEY;
     }
   } catch {
     // fallback silencioso
   }
-  return fallback;
+  return {
+    url: String(url || '').replace(/\/$/, ''),
+    key: String(key || '').trim()
+  };
 };
 
-const SUPABASE_URL = getEnvVar('VITE_SUPABASE_URL', '').replace(/\/$/, '');
-const SUPABASE_ANON_KEY = getEnvVar('VITE_SUPABASE_ANON_KEY', '');
-const HAS_SUPABASE = Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
-
 async function supabaseRequest(path, options = {}) {
-  if (!HAS_SUPABASE) return null;
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, {
+  const { url, key } = getSupabaseConfig();
+  if (!url || !key) return null;
+  const res = await fetch(`${url}/rest/v1/${path}`, {
     ...options,
     headers: {
-      apikey: SUPABASE_ANON_KEY,
-      Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+      apikey: key,
+      Authorization: `Bearer ${key}`,
       'Content-Type': 'application/json',
       ...(options.headers || {})
     }
@@ -81,7 +81,8 @@ async function supabaseRequest(path, options = {}) {
 }
 
 async function pingSupabaseHeartbeat() {
-  if (!HAS_SUPABASE) return false;
+  const { url, key } = getSupabaseConfig();
+  if (!url || !key) return false;
   try {
     await supabaseRequest('studio_settings?on_conflict=key', {
       method: 'POST',
@@ -98,7 +99,8 @@ async function pingSupabaseHeartbeat() {
 }
 
 async function saveStudioSettingCloud(key, value) {
-  if (!HAS_SUPABASE) return;
+  const cfg = getSupabaseConfig();
+  if (!cfg.url || !cfg.key) return;
   try {
     await supabaseRequest('studio_settings?on_conflict=key', {
       method: 'POST',
@@ -2812,7 +2814,6 @@ function AdminPanelPage({
   const [syncing, setSyncing] = useState(false);
 
   useEffect(() => {
-    if (!HAS_SUPABASE) return;
     supabaseRequest('studio_settings?key=eq.admin_pin_hash')
       .then((rows) => {
         if (rows && rows[0]?.value?.hash) {
@@ -3046,7 +3047,7 @@ function AdminPanelPage({
                   </span>
                 ) : (
                   <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-semibold">
-                    <CloudOff className="w-3.5 h-3.5" /> Modo Local (Configure o Supabase para nuvem)
+                    <CloudOff className="w-3.5 h-3.5" /> Modo Local (Verifique internet ou SQL)
                   </span>
                 )}
               </div>
@@ -3057,21 +3058,19 @@ function AdminPanelPage({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
-            {HAS_SUPABASE && (
-              <button
-                type="button"
-                onClick={async () => {
-                  setSyncing(true);
-                  await onManualSync();
-                  setSyncing(false);
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-full bg-[#FAF6F5] border border-[#23171C]/15 text-xs font-medium hover:border-[#C86D84] cursor-pointer"
-                title="Atualizar agenda da nuvem"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
-                Atualizar
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={async () => {
+                setSyncing(true);
+                await onManualSync();
+                setSyncing(false);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-full bg-[#FAF6F5] border border-[#23171C]/15 text-xs font-medium hover:border-[#C86D84] cursor-pointer"
+              title="Atualizar agenda da nuvem"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+              Atualizar
+            </button>
 
             <button
               type="button"
@@ -3687,7 +3686,7 @@ export default function App() {
   const [bookingOpen, setBookingOpen] = useState(false);
   const [bookingPreService, setBookingPreService] = useState(null);
   const [bookingPreCoupon, setBookingPreCoupon] = useState(null);
-  const [cloudStatus, setCloudStatus] = useState(HAS_SUPABASE ? 'connecting' : 'local');
+  const [cloudStatus, setCloudStatus] = useState('connecting');
 
   const [services] = useState(() => {
     try {
@@ -3761,7 +3760,8 @@ export default function App() {
   });
 
   const syncFromSupabase = useCallback(async () => {
-    if (!HAS_SUPABASE) {
+    const { url, key } = getSupabaseConfig();
+    if (!url || !key) {
       setCloudStatus('local');
       return;
     }
@@ -3904,34 +3904,32 @@ export default function App() {
 
   const handleCreateAppointment = async (newAppt) => {
     setAppointments((prev) => [...prev, newAppt]);
-    if (HAS_SUPABASE) {
-      try {
-        await supabaseRequest('appointments', {
-          method: 'POST',
-          headers: { Prefer: 'return=minimal' },
-          body: JSON.stringify({
-            id: newAppt.id,
-            service_id: newAppt.serviceId,
-            service_name: newAppt.serviceName,
-            date: newAppt.date,
-            start_minutes: newAppt.startMinutes,
-            duration_minutes: newAppt.durationMinutes,
-            time_label: newAppt.timeLabel,
-            client_name: newAppt.clientName,
-            client_phone: newAppt.clientPhone,
-            anamnesis: newAppt.anamnesis || {},
-            original_price: newAppt.originalPrice ?? newAppt.finalPrice,
-            discount_amount: newAppt.discountAmount ?? 0,
-            final_price: newAppt.finalPrice,
-            coupon_code: newAppt.couponCode || null,
-            pix_payload: newAppt.pixPayload || '',
-            status: 'confirmed'
-          })
-        });
-        setCloudStatus('connected');
-      } catch {
-        setCloudStatus('local');
-      }
+    try {
+      await supabaseRequest('appointments', {
+        method: 'POST',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          id: newAppt.id,
+          service_id: newAppt.serviceId,
+          service_name: newAppt.serviceName,
+          date: newAppt.date,
+          start_minutes: newAppt.startMinutes,
+          duration_minutes: newAppt.durationMinutes,
+          time_label: newAppt.timeLabel,
+          client_name: newAppt.clientName,
+          client_phone: newAppt.clientPhone,
+          anamnesis: newAppt.anamnesis || {},
+          original_price: newAppt.originalPrice ?? newAppt.finalPrice,
+          discount_amount: newAppt.discountAmount ?? 0,
+          final_price: newAppt.finalPrice,
+          coupon_code: newAppt.couponCode || null,
+          pix_payload: newAppt.pixPayload || '',
+          status: 'confirmed'
+        })
+      });
+      setCloudStatus('connected');
+    } catch {
+      setCloudStatus('local');
     }
   };
 
@@ -3939,72 +3937,62 @@ export default function App() {
     setAppointments((prev) =>
       prev.map((item) => (item.id === apptId ? { ...item, status: 'cancelled' } : item))
     );
-    if (HAS_SUPABASE) {
-      try {
-        await supabaseRequest(`appointments?id=eq.${encodeURIComponent(apptId)}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ status: 'cancelled' })
-        });
-      } catch {}
-    }
+    try {
+      await supabaseRequest(`appointments?id=eq.${encodeURIComponent(apptId)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: 'cancelled' })
+      });
+    } catch {}
   };
 
   const handleAddBlockedSlot = async (block) => {
     setBlockedSlots((prev) => [...prev, block]);
-    if (HAS_SUPABASE) {
-      try {
-        await supabaseRequest('blocked_slots', {
-          method: 'POST',
-          body: JSON.stringify({
-            id: block.id,
-            date: block.date,
-            full_day: block.fullDay,
-            start_minutes: block.startMinutes,
-            end_minutes: block.endMinutes
-          })
-        });
-      } catch {}
-    }
+    try {
+      await supabaseRequest('blocked_slots', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: block.id,
+          date: block.date,
+          full_day: block.fullDay,
+          start_minutes: block.startMinutes,
+          end_minutes: block.endMinutes
+        })
+      });
+    } catch {}
   };
 
   const handleDeleteBlockedSlot = async (blockId) => {
     setBlockedSlots((prev) => prev.filter((x) => x.id !== blockId));
-    if (HAS_SUPABASE) {
-      try {
-        await supabaseRequest(`blocked_slots?id=eq.${encodeURIComponent(blockId)}`, {
-          method: 'DELETE'
-        });
-      } catch {}
-    }
+    try {
+      await supabaseRequest(`blocked_slots?id=eq.${encodeURIComponent(blockId)}`, {
+        method: 'DELETE'
+      });
+    } catch {}
   };
 
   const handleAddCoupon = async (couponObj) => {
     setCoupons((prev) => [...prev.filter((c) => c.code !== couponObj.code), couponObj]);
-    if (HAS_SUPABASE) {
-      try {
-        await supabaseRequest('coupons?on_conflict=code', {
-          method: 'POST',
-          headers: { Prefer: 'resolution=merge-duplicates' },
-          body: JSON.stringify({
-            code: couponObj.code,
-            discount_percent: couponObj.discountPercent,
-            label: couponObj.label,
-            active: couponObj.active
-          })
-        });
-      } catch {}
-    }
+    try {
+      await supabaseRequest('coupons?on_conflict=code', {
+        method: 'POST',
+        headers: { Prefer: 'resolution=merge-duplicates' },
+        body: JSON.stringify({
+          code: couponObj.code,
+          discount_percent: couponObj.discountPercent,
+          label: couponObj.label,
+          active: couponObj.active
+        })
+      });
+    } catch {}
   };
 
   const handleDeleteCoupon = async (code) => {
     setCoupons((prev) => prev.filter((x) => x.code !== code));
-    if (HAS_SUPABASE) {
-      try {
-        await supabaseRequest(`coupons?code=eq.${encodeURIComponent(code)}`, {
-          method: 'DELETE'
-        });
-      } catch {}
-    }
+    try {
+      await supabaseRequest(`coupons?code=eq.${encodeURIComponent(code)}`, {
+        method: 'DELETE'
+      });
+    } catch {}
   };
 
   const handleSaveTestimonials = async (nextList) => {
