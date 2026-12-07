@@ -357,11 +357,11 @@ const STUDIO_INFO = {
 
 const DEFAULT_REFERRAL_CONFIG = {
   active: true,
-  referrerRewardPercent: 10,
-  referredDiscountPercent: 10,
-  maxStackedPercent: 30,
+  referrerRewardPercent: 0,
+  referredDiscountPercent: 0,
+  maxStackedPercent: 0,
   rulesNote:
-    'A cada amiga indicada que concluir o atendimento, você ganha 10% de desconto cumulativo (até 30% por atendimento) e sua amiga já garante 10% OFF na 1ª visita.'
+    'Indique amigas para o estúdio e acompanhe suas indicações com condições especiais definidas pelo estúdio.'
 };
 
 const DEFAULT_REFERRALS = [
@@ -373,7 +373,7 @@ const DEFAULT_REFERRALS = [
     referredName: 'Larissa Souza',
     referredPhone: '(19) 99888-1122',
     status: 'confirmed',
-    rewardPercent: 10,
+    rewardPercent: 0,
     createdAt: '2026-11-28'
   }
 ];
@@ -1402,18 +1402,12 @@ function ReferralProgramPage({
   const [referredName, setReferredName] = useState('');
   const [referredPhone, setReferredPhone] = useState('');
   const [generatedCode, setGeneratedCode] = useState(activeReferralCode || '');
-  const [copiedCode, setCopiedCode] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
+  const [copiedCode, setCopiedCode] = useState(false);
 
-  useEffect(() => {
-    if (activeReferralCode && !generatedCode) {
-      setGeneratedCode(activeReferralCode);
-    }
-  }, [activeReferralCode, generatedCode]);
-
-  const rewardStep = Number(referralConfig?.referrerRewardPercent || 10);
-  const friendDiscount = Number(referralConfig?.referredDiscountPercent || 10);
-  const maxStacked = Number(referralConfig?.maxStackedPercent || 30);
+  const rewardStep = Number(referralConfig?.referrerRewardPercent ?? 0);
+  const friendDiscount = Number(referralConfig?.referredDiscountPercent ?? 0);
+  const maxStacked = Number(referralConfig?.maxStackedPercent ?? 0);
 
   const handleCreateReferral = async (e) => {
     e.preventDefault();
@@ -1443,15 +1437,20 @@ function ReferralProgramPage({
 
   const inviteLink = useMemo(() => {
     const origin = typeof window !== 'undefined' ? window.location.origin : '';
-    const codeToUse = generatedCode || 'MF-AMIGA10';
+    const codeToUse = generatedCode || 'MF-AMIGA';
     return `${origin}/?ref=${encodeURIComponent(codeToUse)}`;
   }, [generatedCode]);
 
   const whatsappInviteUrl = useMemo(() => {
+    const codeLabel = generatedCode || 'MF-AMIGA';
+    const friendBenefitLine =
+      friendDiscount > 0
+        ? `Usando meu código *${codeLabel}* você garante *${friendDiscount}% OFF* no seu primeiro atendimento! ✨`
+        : `Use meu código *${codeLabel}* na sua indicação! ✨`;
     const msg = [
       `Oi! Olha esse estúdio incrível em Americana que eu super indico: *Mayra Fontes Nail Studio* 💕`,
       `Especialista em *Molde F1* com acabamento super natural e atendimento exclusivo.`,
-      `Usando meu código *${generatedCode || 'MF-AMIGA10'}* você ganha *${friendDiscount}% OFF* no seu primeiro atendimento! ✨`,
+      friendBenefitLine,
       `Agende por aqui: ${inviteLink}`
     ].join('\n');
     const digits = referredPhone.replace(/\D/g, '');
@@ -1470,11 +1469,11 @@ function ReferralProgramPage({
             <Gift className="w-3.5 h-3.5" /> Programa Indique & Ganhe
           </span>
           <h1 className="font-serif-editorial text-4xl sm:text-5xl font-medium text-[#23171C]">
-            Indicou, <span className="italic text-[#C86D84]">ganhou {rewardStep}%</span> por amiga
+            Indique suas <span className="italic text-[#C86D84]">amigas</span> para o estúdio
           </h1>
           <p className="text-sm text-[#23171C]/70 leading-relaxed">
             {referralConfig?.rulesNote ||
-              `A cada amiga que agendar com sua indicação, você acumula ${rewardStep}% de desconto (até ${maxStacked}%) e ela ganha ${friendDiscount}% OFF na 1ª visita.`}
+              'Indique amigas pelo número/WhatsApp e acompanhe suas indicações com benefício de desconto definido pelo estúdio.'}
           </p>
         </div>
 
@@ -1483,17 +1482,22 @@ function ReferralProgramPage({
             {
               step: '01',
               title: 'Gere Seu Código VIP',
-              desc: 'Preencha seu nome e o nome da amiga que você quer indicar para gerar seu link personalizado.'
+              desc: 'Preencha seu nome, WhatsApp e os dados da amiga indicada para gerar seu convite personalizado.'
             },
             {
               step: '02',
-              title: 'Ela Ganha 10% na 1ª Visita',
-              desc: 'Sua amiga recebe o convite no WhatsApp com 10% de desconto automático na pré-reserva.'
+              title: 'Envie Pelo WhatsApp',
+              desc: 'Compartilhe o convite direto no número da sua amiga para ela agendar com sua indicação.'
             },
             {
               step: '03',
-              title: `Você Ganha +${rewardStep}% Por Pessoa`,
-              desc: `Cada indicação confirmada soma +${rewardStep}% para você (cumulativo até ${maxStacked}% por atendimento).`
+              title: 'Ganhe Desconto nas Indicações',
+              desc:
+                rewardStep > 0
+                  ? `Cada indicação confirmada libera ${rewardStep}% de desconto${
+                      maxStacked > 0 ? ` (até ${maxStacked}%)` : ''
+                    } conforme regra do estúdio.`
+                  : 'Suas indicações confirmadas garantem desconto especial aplicado pelo estúdio.'
             }
           ].map((card) => (
             <div
@@ -1594,12 +1598,12 @@ function ReferralProgramPage({
               <p className="text-[11px] text-[#23171C]/60">Código promocional de indicação:</p>
               <div className="flex items-center justify-between gap-2">
                 <span className="font-mono text-lg font-bold text-[#23171C]">
-                  {generatedCode || 'MF-AMIGA10'}
+                  {generatedCode || 'MF-AMIGA'}
                 </span>
                 <button
                   type="button"
                   onClick={() => {
-                    navigator.clipboard?.writeText(generatedCode || 'MF-AMIGA10');
+                    navigator.clipboard?.writeText(generatedCode || 'MF-AMIGA');
                     setCopiedCode(true);
                     setTimeout(() => setCopiedCode(false), 2500);
                   }}
@@ -1700,7 +1704,7 @@ function HomePage({
                   </LuxuryButton>
                   <LuxuryButton variant="secondary" onClick={() => navigate('/indicacoes')}>
                     <Gift className="w-4 h-4 text-[#C86D84]" />
-                    <span>Indique & Ganhe 10%</span>
+                    <span>Indique & Ganhe</span>
                   </LuxuryButton>
                 </div>
               </Reveal>
@@ -2319,7 +2323,7 @@ function ExperiencePage({ onOpenBooking }) {
   );
 }
 
-function FaqPage({ onOpenBooking }) {
+function FaqPage({ referralConfig, onOpenBooking }) {
   const [openIdx, setOpenIdx] = useState(0);
   const faqs = [
     {
@@ -2336,7 +2340,9 @@ function FaqPage({ onOpenBooking }) {
     },
     {
       q: 'Como funciona o programa Indique & Ganhe?',
-      a: 'A cada amiga indicada que realizar o atendimento, você acumula 10% de desconto (até 30% por atendimento) e ela ganha 10% OFF na primeira visita.'
+      a:
+        referralConfig?.rulesNote ||
+        'Você indica uma amiga informando o contato/WhatsApp dela, gera o código de indicação e o desconto é aplicado conforme as condições ativas do estúdio.'
     }
   ];
 
@@ -4775,19 +4781,21 @@ function AdminPanelPage({
                         Programa Indique & Ganhe
                       </span>
                       <h3 className="font-serif-editorial text-2xl text-[#23171C]">
-                        Indicações & Recompensa de {referralConfig?.referrerRewardPercent || 10}%
+                        Indicações & Desconto Configurável
                       </h3>
                     </div>
-                    <div className="flex items-center gap-3 text-xs">
+                    <div className="flex flex-wrap items-center gap-3 text-xs">
                       <label className="flex items-center gap-1.5">
-                        <span>Por indicação (%):</span>
+                        <span>Desconto indicação (%):</span>
                         <input
                           type="number"
-                          value={referralConfig?.referrerRewardPercent ?? 10}
+                          min="0"
+                          max="100"
+                          value={referralConfig?.referrerRewardPercent ?? 0}
                           onChange={(e) =>
                             onSaveReferralConfig({
                               ...referralConfig,
-                              referrerRewardPercent: Math.max(1, Number(e.target.value) || 10)
+                              referrerRewardPercent: Math.max(0, Number(e.target.value) || 0)
                             })
                           }
                           className="w-16 px-2 py-1 rounded-lg border border-[#23171C]/15"
@@ -4797,11 +4805,13 @@ function AdminPanelPage({
                         <span>Teto (%):</span>
                         <input
                           type="number"
-                          value={referralConfig?.maxStackedPercent ?? 30}
+                          min="0"
+                          max="100"
+                          value={referralConfig?.maxStackedPercent ?? 0}
                           onChange={(e) =>
                             onSaveReferralConfig({
                               ...referralConfig,
-                              maxStackedPercent: Math.max(10, Number(e.target.value) || 30)
+                              maxStackedPercent: Math.max(0, Number(e.target.value) || 0)
                             })
                           }
                           className="w-16 px-2 py-1 rounded-lg border border-[#23171C]/15"
@@ -4823,13 +4833,18 @@ function AdminPanelPage({
                         >
                           <div>
                             <p className="font-bold text-[#23171C]">
-                              Indicou: {ref.referrerName} • Código:{' '}
+                              Indicou: {ref.referrerName}{' '}
+                              {ref.referrerPhone ? `(${ref.referrerPhone})` : ''} • Código:{' '}
                               <span className="font-mono text-[#C86D84]">{ref.referralCode}</span>
                             </p>
                             <p className="text-[#23171C]/70">
                               Amiga indicada: <strong>{ref.referredName}</strong>{' '}
-                              {ref.referredPhone ? `(${ref.referredPhone})` : ''} • Ganho:{' '}
-                              <strong>+{ref.rewardPercent || 10}%</strong>
+                              {ref.referredPhone ? `(${ref.referredPhone})` : ''} • Desconto:{' '}
+                              <strong>
+                                {Number(ref.rewardPercent ?? referralConfig?.referrerRewardPercent ?? 0) > 0
+                                  ? `${Number(ref.rewardPercent ?? referralConfig?.referrerRewardPercent ?? 0)}%`
+                                  : 'Sob regra do estúdio'}
+                              </strong>
                             </p>
                           </div>
                           <div className="flex items-center gap-2">
@@ -4840,7 +4855,7 @@ function AdminPanelPage({
                                   : 'bg-amber-100 text-amber-800'
                               }`}
                             >
-                              {ref.status === 'confirmed' ? 'Confirmada (+10%)' : 'Pendente'}
+                              {ref.status === 'confirmed' ? 'Confirmada' : 'Pendente'}
                             </span>
                             {ref.status !== 'confirmed' && (
                               <button
@@ -5837,7 +5852,7 @@ export default function App() {
           <ExperiencePage onOpenBooking={handleOpenBooking} />
         )}
         {currentPath === '/duvidas' && (
-          <FaqPage onOpenBooking={handleOpenBooking} />
+          <FaqPage referralConfig={referralConfig} onOpenBooking={handleOpenBooking} />
         )}
         {currentPath === '/painel' && (
           <AdminPanelPage
